@@ -5,10 +5,15 @@ name: Nifty 500 AI daily
 
 on:
   schedule:                    # times are UTC (India = UTC + 5:30)
-    - cron: '30 14 * * 1-5'    # 20:00 IST Mon-Fri - official NSE files, if NSE lets GitHub download them
-    - cron: '45 18 * * 1-5'    # 00:15 IST - the GitHub data mirrors have the day's files by now
-    - cron: '30 21 * * 1-5'    # 03:00 IST - safety net
-    - cron: '30 2 * * 2-6'     # 08:00 IST (next morning) - last catch-up before the market opens
+    # odd minutes on purpose: GitHub delays and sometimes drops scheduled runs at busy times (start of the hour);
+    # a run that finds nothing new stops after the price check (about 40 s)
+    - cron: '41 14 * * 1-5'    # 20:11 IST Mon-Fri - official NSE files, if NSE lets GitHub download them
+    - cron: '23 16 * * 1-5'    # 21:53 IST - second try
+    - cron: '53 18 * * 1-5'    # 00:23 IST - the GitHub data mirrors have the day's files by now
+    - cron: '17 20 * * 1-5'    # 01:47 IST - safety net
+    - cron: '37 21 * * 1-5'    # 03:07 IST - safety net
+    - cron: '7 1 * * 2-6'      # 06:37 IST (next morning) - catch-up
+    - cron: '19 2 * * 2-6'     # 07:49 IST (next morning) - last catch-up before the market opens
   workflow_dispatch:           # "Run workflow" button on the Actions tab
     inputs:
       mode:
