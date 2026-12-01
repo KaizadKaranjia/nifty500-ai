@@ -350,6 +350,14 @@ def validate_bhav_for(d: pd.Timestamp):
 def update_prices(store: PriceStore, fetcher: Fetcher, cfg: dict, today: pd.Timestamp) -> list[pd.Timestamp]:
     """Download and apply every trading day after the store's last session up to `today`."""
     last = store.last_date()
+    ok = set(store.universe.loc[store.universe["status"] == "ok", "symbol"])
+    lasts = pd.Series([d.index.max() for s, d in store.prices.items() if s in ok and len(d) >= 60])
+    if len(lasts) and lasts.mode().iloc[0] < last:   # a few stocks are ahead of the rest: start where most stocks end
+        common = lasts.mode().iloc[0]
+        n_ahead = sum(1 for s, d in store.prices.items() if s in ok and len(d) and d.index.max() > common)
+        log.warning("%d stock(s) end after %s (up to %s), where most stocks end - downloading from %s", n_ahead,
+                    common.date(), last.date(), common.date())
+        last = common
     cand = [d for d in pd.bdate_range(last + pd.Timedelta(days=1), today)]
     if not cand:
         log.info("prices already up to date (last session %s)", last.date())
@@ -452,7 +460,12 @@ def read_constituents(raw: bytes) -> pd.DataFrame:
 
 
 def refresh_universe(store: PriceStore, fetcher: Fetcher, cfg: dict, today: pd.Timestamp, force: bool = False):
-    """Refresh the Nifty 500 list (weekly by default). New members get history from the GitHub tracker."""
+    """Refresh the Nifty 500 list (weekly by default). New members get history from the GitHub tracker.
+
+    The tracker history is cut at the store's last session: later sessions come from the bhavcopy, as for every
+    other stock. Otherwise one new member whose tracker file is a day ahead moves store.last_date() forward, the
+    bhavcopy of that day is never downloaded for the other stocks, and the GitHub job stops with "exported session
+    ... is not the latest session" (HEGRAPHITE, 1-Dec-2026)."""
     last = store.meta.get("universe_checked")
     days = int(cfg.get("refresh_days", 7))
     if not force and last and (today - pd.Timestamp(last)).days < days:
@@ -485,16 +498,42 @@ def refresh_universe(store: PriceStore, fetcher: Fetcher, cfg: dict, today: pd.T
         U.at[s, "status"] = "removed"
         U.at[s, "note"] = f"left the Nifty 500 (seen {today.date()}); prices still tracked for open calls"
     meta = cons.set_index(cons["Symbol"].str.strip())
+    ok_now = set(store.universe.loc[store.universe["status"] == "ok", "symbol"])
+    idx = [d.index for s, d in store.prices.items() if s in ok_now and len(d)]
+    has_data = bool(idx)
+    cal = None                                  # sessions held by more than a stray stock or two of the current members
+    if idx:
+        cnt = pd.Series(1, index=idx[0].append(idx[1:])).groupby(level=0).size()
+        cal = cnt.index[cnt >= max(2, int(0.02 * len(idx)))]
+    store_last = store.last_date()              # last session of the current members, before anyone is added
     for s in added:
         if s not in store.prices or len(store.prices[s]) < 60:
             url = cfg.get("history_url", "").format(symbol_lower=s.lower(), symbol=s)
             st, raw = fetcher.get(url) if url else ("error", None)
             hist = read_tracker_history(raw) if st == "ok" else None
+            listed_later = False
+            if hist is not None and has_data:
+                later = hist.index > store_last
+                if later.any():
+                    listed_later = bool(later.all())    # first bar after the store's last session: nothing to backfill
+                    log.info("new member %s: %d tracker bar(s) after %s left out - the bhavcopy adds them", s,
+                             int(later.sum()), store_last.date())
+                    hist = hist[~later]
+                if len(hist) and len(cal):              # e.g. a Sunday Muhurat bar the store never downloaded
+                    stray = (hist.index >= cal.min()) & ~hist.index.isin(cal)
+                    if stray.sum() > max(20, 0.05 * len(hist)):     # not a few odd dates: format change? keep all
+                        log.warning("new member %s: %d of %d tracker dates are not store sessions - kept as they are",
+                                    s, int(stray.sum()), len(hist))
+                    elif stray.any():
+                        log.info("new member %s: %d tracker bar(s) on dates the store does not hold left out (%s)", s,
+                                 int(stray.sum()), ", ".join(str(x.date()) for x in hist.index[stray][:5]))
+                        hist = hist[~stray]
             if hist is None:
                 log.warning("no history found for new member %s - it will be rated once it has 210 sessions", s)
                 hist = pd.DataFrame(columns=PRICE_COLS, index=pd.DatetimeIndex([], name="date"))
             store.prices[s] = hist
-            backfill_symbol(store, fetcher, cfg, s)
+            if not listed_later:
+                backfill_symbol(store, fetcher, cfg, s)
         U.loc[s, ["company", "industry", "status", "note"]] = [meta.at[s, "Company Name"], meta.at[s, "Industry"], "ok",
                                                               "added to the Nifty 500"]
     store.universe = U.reset_index()
