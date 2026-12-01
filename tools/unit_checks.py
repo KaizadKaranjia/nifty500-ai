@@ -103,5 +103,109 @@ try:
 except Exception:
     good = False
 check("same file accepted for its own date", good)
+
+# 6. a new Nifty 500 member whose tracker history runs past the store must not move the store's last session
+#    (1-Dec-2026: HEGRAPHITE had 30-Nov, the store ended 27-Nov, so the 30-Nov bhavcopy was never downloaded)
+import tempfile  # noqa: E402
+
+
+class FakeFetcher:
+    def __init__(self, files):
+        self.files, self.urls = files, []
+
+    def get(self, url):
+        self.urls.append(url)
+        return ("ok", self.files[url]) if url in self.files else ("missing", None)
+
+
+def bars(dates):
+    ix = pd.DatetimeIndex(pd.to_datetime(dates), name="date")
+    one = [100.0] * len(ix)
+    return pd.DataFrame({"open": one, "high": one, "low": one, "close": one, "volume": [1000.0] * len(ix),
+                         "deliv_qty": [500.0] * len(ix), "trades": [10.0] * len(ix), "series": ["EQ"] * len(ix),
+                         "deliv_per": [50.0] * len(ix), "turnover_cr": [0.01] * len(ix)}, index=ix)
+
+
+def tracker_csv(dates):
+    return ("Date,Open,High,Low,Close,Volume,Series,TOTAL_TRADES,QTY_PER_TRADE,DLV_QTY\n" +
+            "".join(f"{d},540.0,542.0,529.8,529.8,643706,BE,3303,194.89,643706\n" for d in dates)).encode()
+
+
+def bhav_csv(date1, rows):
+    """sec_bhavdata_full file for one session: rows = {symbol: (prev_close, close)}, padded to 520 rows."""
+    rows = dict(rows) | {f"FILL{i}": (50.0, 50.0) for i in range(520 - len(rows))}
+    return ("SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, LAST_PRICE, CLOSE_PRICE, AVG_PRICE, "
+            "TTL_TRD_QNTY, TURNOVER_LACS, NO_OF_TRADES, DELIV_QTY, DELIV_PER\n" +
+            "".join(f"{s}, EQ, {date1}, {p}, {c}, {c}, {c}, {c}, {c}, {c}, 1000, 1, 10, 500, 50\n"
+                    for s, (p, c) in rows.items())).encode()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = du.PriceStore(Path(tmp))
+    old = [f"S{i:03d}" for i in range(460)]
+    store.prices = {s: bars(["2026-11-26", "2026-11-27"]) for s in old[:5] + ["GONE"]}
+    store.universe = pd.DataFrame({"symbol": old + ["GONE"], "company": old + ["Gone Ltd"],
+                                   "industry": ["X"] * 461, "status": ["ok"] * 461, "note": [""] * 461})
+    cons = ("Company Name,Industry,Symbol,Series,ISIN Code\n" +
+            "".join(f"{s} Ltd,X,{s},EQ,INE{i:09d}\n" for i, s in enumerate(old + ["NEWA", "NEWB"]))).encode()
+    hist = "https://tracker.test/{symbol_lower}.csv"
+    ff = FakeFetcher({"https://list.test/n500.csv": cons,
+                      hist.format(symbol_lower="newa"): tracker_csv(["2026-11-26", "2026-11-27", "2026-11-30"]),
+                      hist.format(symbol_lower="newb"): tracker_csv(["2026-11-30"])})
+    scfg = {"constituents_url": "https://list.test/n500.csv", "history_url": hist, "refresh_days": "7",
+            "nse_bhav_url": "https://bhav.test/{ddmmyyyy}.csv", "mirror_bhav_url": ""}
+    du.refresh_universe(store, ff, scfg, pd.Timestamp("2026-12-01"), force=True)
+    U = store.universe.set_index("symbol")
+    check("new members added, leaver marked removed", U.at["NEWA", "status"] == "ok" and U.at["NEWB", "status"] == "ok"
+          and U.at["GONE", "status"] == "removed")
+    check("tracker bars after the store's last session are left out",
+          store.prices["NEWA"].index.max() == pd.Timestamp("2026-11-27") and len(store.prices["NEWA"]) == 2)
+    check("store's last session stays 27-Nov, so 30-Nov is still downloaded",
+          store.last_date() == pd.Timestamp("2026-11-27"))
+    check("stock listed after the store's last session starts empty, no 400-day backfill",
+          len(store.prices["NEWB"]) == 0 and not any(u.startswith("https://bhav.test/") for u in ff.urls))
+    ff.files["https://bhav.test/30112026.csv"] = bhav_csv("30-Nov-2026", {**{s: (100.0, 101.0) for s in old[:5]},
+                                                                          "NEWA": (529.8, 531.0), "NEWB": (0.0, 99.0)})
+    applied = du.update_prices(store, ff, scfg, pd.Timestamp("2026-12-01"))
+    check("30-Nov downloaded and applied to old and new members, no false corporate action",
+          applied == [pd.Timestamp("2026-11-30")] and store.prices["S000"].index.max() == pd.Timestamp("2026-11-30")
+          and store.prices["NEWA"].index.max() == pd.Timestamp("2026-11-30") and len(store.prices["NEWB"]) == 1
+          and not store.ca_run)
+
+# 7. tracker bars on dates the store never downloaded (a Sunday Muhurat session) are left out for new members
+with tempfile.TemporaryDirectory() as tmp:
+    store = du.PriceStore(Path(tmp))
+    old = [f"S{i:03d}" for i in range(460)]
+    days = ["2026-11-06", "2026-11-09", "2026-11-27"]
+    store.prices = {s: bars(days) for s in old[:5]}
+    store.bench = {"NIFTY50": bars(days)[["open", "high", "low", "close", "volume"]]}
+    store.universe = pd.DataFrame({"symbol": old, "company": old, "industry": ["X"] * 460, "status": ["ok"] * 460,
+                                   "note": [""] * 460})
+    cons = ("Company Name,Industry,Symbol,Series,ISIN Code\n" +
+            "".join(f"{s} Ltd,X,{s},EQ,INE{i:09d}\n" for i, s in enumerate(old + ["NEWC"]))).encode()
+    ff = FakeFetcher({"https://list.test/n500.csv": cons,
+                      hist.format(symbol_lower="newc"): tracker_csv(["2016-06-03", "2026-11-06", "2026-11-08",
+                                                                     "2026-11-09", "2026-11-27"])})
+    du.refresh_universe(store, ff, scfg, pd.Timestamp("2026-12-01"), force=True)
+    check("stray Sunday bar dropped, older history and store sessions kept",
+          [str(x.date()) for x in store.prices["NEWC"].index] == ["2016-06-03", "2026-11-06", "2026-11-09", "2026-11-27"])
+
+# 8. a store where one stock is already ahead (saved by the old code) downloads the missing session for the rest
+with tempfile.TemporaryDirectory() as tmp:
+    store = du.PriceStore(Path(tmp))
+    old = [f"S{i:03d}" for i in range(5)]
+    hist70 = [str(x.date()) for x in pd.bdate_range(end="2026-11-27", periods=70)]
+    store.prices = {s: bars(hist70) for s in old}
+    store.prices["AHEAD"] = bars(hist70 + ["2026-11-30"])
+    store.universe = pd.DataFrame({"symbol": old + ["AHEAD"], "company": old + ["Ahead"], "industry": ["X"] * 6,
+                                   "status": ["ok"] * 6, "note": [""] * 6})
+    ff = FakeFetcher({"https://bhav.test/30112026.csv": bhav_csv("30-Nov-2026", {s: (100.0, 102.0) for s in old}
+                                                                 | {"AHEAD": (100.0, 102.0)}),
+                      "https://bhav.test/01122026.csv": bhav_csv("01-Dec-2026", {s: (102.0, 103.0) for s in old}
+                                                                 | {"AHEAD": (100.0, 101.0)})})
+    applied = du.update_prices(store, ff, scfg, pd.Timestamp("2026-12-01"))
+    check("missing 30-Nov fetched for the stocks behind, no false corporate actions",
+          applied == [pd.Timestamp("2026-11-30"), pd.Timestamp("2026-12-01")] and not store.ca_run
+          and pd.Timestamp("2026-11-30") in store.prices["S000"].index and len(store.prices["AHEAD"]) == 72)
 print("ALL PASS" if ok else "SOME CHECKS FAILED")
 sys.exit(0 if ok else 1)
