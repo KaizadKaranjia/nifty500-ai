@@ -156,12 +156,15 @@ def main() -> int:
     if (out / "recommendation_history.csv").exists():
         shutil.copy2(out / "recommendation_history.csv", res / "backup" / "recommendation_history.csv")
     folder = f"d/{latest.date()}"
+    files = {k: f"{folder}/{k}.json" for k in ("signals", "calls", "success")}
+    if (day_dir / "handpicked.json").exists():              # 'AI Handpicked' tabs (n5ai/handpicked.py)
+        files["handpicked"] = f"{folder}/handpicked.json"
     status = {
         "schema": 1,
         "session_date": str(latest.date()),
         "generated_utc": man["generated_utc"],
         "folder": folder,
-        "files": {k: f"{folder}/{k}.json" for k in ("signals", "calls", "success")},
+        "files": files,
         "counts": man["counts"],
         "headline": man["headline"],
         "regime": man.get("regime"),
