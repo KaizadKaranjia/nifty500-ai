@@ -8,6 +8,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from n5ai import data_update as du  # noqa: E402
+from n5ai import handpicked as hp  # noqa: E402
 from n5ai import tracker as tk  # noqa: E402
 
 ok = True
@@ -207,5 +208,236 @@ with tempfile.TemporaryDirectory() as tmp:
     check("missing 30-Nov fetched for the stocks behind, no false corporate actions",
           applied == [pd.Timestamp("2026-11-30"), pd.Timestamp("2026-12-01")] and not store.ca_run
           and pd.Timestamp("2026-11-30") in store.prices["S000"].index and len(store.prices["AHEAD"]) == 72)
+
+# 9. 'AI Handpicked' (n5ai/handpicked.py): gate M, filter H, levels of tabs A / B, repeats, paper trades, JSON
+import json  # noqa: E402
+
+from n5ai.common import TF_RULES  # noqa: E402
+
+hdays = pd.bdate_range("2025-06-02", periods=260)
+hasof = hdays[-1]
+
+
+def n500(closes):
+    c = np.asarray(closes, dtype=float)
+    return {"NIFTY500": pd.DataFrame({"open": c, "high": c, "low": c, "close": c, "volume": 0.0}, index=hdays)}
+
+
+up = np.linspace(20000.0, 24000.0, 260)
+g = hp.market_gate(n500(up), hasof)
+check("gate M open in an uptrend, with the Nifty 500 close and its 50/200-day averages",
+      g["open"] and g["n500_close"] == 24000.0 and abs(g["sma50"] - up[-50:].mean()) < 1e-6
+      and abs(g["sma200"] - up[-200:].mean()) < 1e-6 and g["n500_date"] == str(hasof.date()))
+g = hp.market_gate(n500(up[::-1]), hasof)
+check("gate M closed in a downtrend", not g["open"] and g["n500_close"] == 20000.0)
+dip = np.r_[np.full(200, 100.0), np.full(59, 110.0), 105.0]           # above the 200-day, below the 50-day
+g = hp.market_gate(n500(dip), hasof)
+check("gate M closed when the close is above the 200-day but not above the 50-day average",
+      not g["open"] and g["sma200"] < 105.0 < g["sma50"])
+check("gate M closed (no numbers) without the Nifty 500 history", not hp.market_gate({}, hasof)["open"])
+
+
+def stock(last_close, old_high=None):
+    c = np.full(260, 90.0)
+    h = c.copy()
+    h[-100] = 100.0                                                     # 52-week high 100
+    if old_high is not None:
+        h[-253] = old_high                                              # just outside the 252-session window
+    c[-1] = h[-1] = last_close
+    return pd.DataFrame({"open": c, "high": h, "low": c, "close": c}, index=hdays)
+
+
+nh = hp.near_high(stock(95.0, old_high=200.0), hasof)
+check("52-week high = highest high of the last 252 sessions (older high ignored)", nh == (95.0, 100.0))
+check("filter H: exactly 5% below the 52-week high passes", hp.passes_h(*hp.near_high(stock(95.0), hasof)))
+check("filter H: 5.01% below the 52-week high fails", not hp.passes_h(*hp.near_high(stock(94.99), hasof)))
+check("filter H: fewer than 200 sessions of history -> not picked", hp.near_high(stock(95.0).iloc[-150:], hasof) is None)
+
+lab, sm, tm, cm, hold = TF_RULES["ST"]
+dec = []
+for sym, tf, typ, side, c_, at in (("NEARHI", "ST", "Buy", 1, 95.0, 2.5), ("FAR", "ST", "Strong Buy", 1, 94.99, 2.5),
+                                   ("SHORTX", "ST", "Short Sell", -1, 95.0, 2.5), ("HOLDX", "ST", "Hold / No fresh trade",
+                                                                                   0, 95.0, 2.5),
+                                   ("NEARHI", "MT", "Buy", 1, 95.0, 2.5)):
+    r = {"symbol": sym, "tf": tf, "type": typ, "side": side, "eligible": True, "close": c_, "atr": at, "conf_buy": 0.21}
+    if side > 0:                                                        # exactly as engine.decide sets the levels
+        r.update(entry=c_ + cm * at, target=c_ + tm * at, stop=c_ - sm * at)
+    elif side < 0:
+        r.update(entry=c_ - cm * at, target=c_ - tm * at, stop=c_ + sm * at)
+    dec.append(r)
+dec = pd.DataFrame(dec)
+hprices = {"NEARHI": stock(95.0), "FAR": stock(94.99), "SHORTX": stock(95.0), "HOLDX": stock(95.0)}
+huni = pd.DataFrame({"symbol": ["NEARHI", "FAR"], "company": ["Near High Ltd", "Far Ltd"],
+                     "industry": ["INFORMATION TECHNOLOGY", "METALS"]})
+rows, g = hp.select(dec, hprices, n500(up), hasof, huni)
+x = rows.iloc[0] if len(rows) else None
+d0 = dec.iloc[0]
+check("pool = short-term Strong Buy / Buy calls passing H (short, hold, mid-term and far-from-high left out)",
+      g["open"] and list(rows["symbol"]) == ["NEARHI"] and x["sector"] == "Information Technology")
+check("tab A levels identical to the main call (entry limit, stop, 3-ATR target)",
+      x is not None and x["entry_limit"] == d0["entry"] and x["stop"] == d0["stop"] and x["target_a"] == d0["target"])
+check("tab B: same entry limit and stop, target 2 ATR (100.00)", x is not None and x["target_b"] == 100.0
+      and abs(x["potential_a_pct"] - 100 * 7.5 / 95) < 1e-9 and abs(x["potential_b_pct"] - 100 * 5 / 95) < 1e-9
+      and abs(x["loss_pct"] - 100 * 3.75 / 95) < 1e-9)
+rows_closed, gc = hp.select(dec, hprices, n500(up[::-1]), hasof, huni)
+check("gate M closed -> no handpicked calls", rows_closed.empty and not gc["open"])
+
+with tempfile.TemporaryDirectory() as tmp:
+    trk = tk.Tracker(Path(tmp) / "recommendations.db")
+    con = trk.con
+    hp.ensure_schema(con)
+    d1, d2 = hasof, hasof + pd.offsets.BDay(1)
+    a = hp.log_calls(con, rows, d1, g, "live")
+    b = hp.log_calls(con, rows, d1, g, "live")
+    c2 = hp.log_calls(con, rows, d2, g, "live")
+    T = pd.read_sql_query("SELECT * FROM hp_calls ORDER BY rule", con)
+    check("one paper trade per tab; same day again = no change; next day while running = repeat (counted once)",
+          a == {"A": {"new": 1, "repeat": 0}, "B": {"new": 1, "repeat": 0}}
+          and b == {"A": {"new": 0, "repeat": 0}, "B": {"new": 0, "repeat": 0}}
+          and c2 == {"A": {"new": 0, "repeat": 1}, "B": {"new": 0, "repeat": 1}} and len(T) == 2
+          and list(T["repeat_count"]) == [1, 1] and set(T["last_seen"]) == {str(d2.date())}
+          and list(T["target"]) == [x["target_a"], 100.0] and list(T["source"]) == ["live", "live"])
+    # price path after the signal: enter 95.5; day 2 high 100.2 (B target 100, A target 102.5 not reached);
+    # day 3 low 91.0 (stop 91.25)
+    nxt = pd.bdate_range(hasof + pd.offsets.BDay(1), periods=3)
+    path = pd.DataFrame({"open": [95.5, 97.0, 95.0], "high": [96.0, 100.2, 95.5], "low": [95.0, 96.5, 91.0],
+                         "close": [95.8, 99.0, 92.0]}, index=nxt)
+    full = {"NEARHI": pd.concat([stock(95.0), path])}
+    hp.evaluate(con, full, None, upto=nxt[1])
+    T = pd.read_sql_query("SELECT * FROM hp_calls ORDER BY rule", con).set_index("rule")
+    check("tab B hits its closer target (exit 100.00, day 2) while tab A is still open",
+          T.at["B", "status"] == "Target hit" and T.at["B", "exit_price"] == 100.0 and T.at["B", "days_held"] == 2
+          and abs(T.at["B", "result_pct"] - 100 * (100.0 / 95.5 - 1 - 0.003)) < 1e-9 and T.at["A", "status"] == "Open")
+    hp.evaluate(con, full, None)
+    T = pd.read_sql_query("SELECT * FROM hp_calls ORDER BY rule", con).set_index("rule")
+    check("tab A stopped out at its stop (91.25) on day 3",
+          T.at["A", "status"] == "Stop hit" and T.at["A", "exit_price"] == 91.25 and T.at["A", "outcome"] == "Loss")
+    e = hp.log_calls(con, rows, nxt[2], g, "live")
+    check("after the paper trade has finished the same stock starts a new call",
+          e == {"A": {"new": 1, "repeat": 0}, "B": {"new": 1, "repeat": 0}}
+          and con.execute("SELECT COUNT(*) FROM hp_calls").fetchone()[0] == 4)
+    tracked = {(r_, "NEARHI"): (str(nxt[2].date()), "Pending") for r_ in "AB"}
+    p = hp.export(Path(tmp) / "out", nxt[2], con, rows, g, "2026-12-02T12:00:00Z", tracked)
+    raw = p.read_bytes()
+    j = json.loads(raw)
+    keys_ok = (set(j) == {"schema", "kind", "session_date", "generated_utc", "gate", "rules", "today", "live", "rebuilt",
+                          "recent", "note"} and set(j["gate"]) >= {"open", "n500_close", "sma50", "sma200", "stale"}
+               and set(j["rules"]) == {"A", "B"} and set(j["today"]) == {"A", "B"} and set(j["live"]) == {"A", "B"}
+               and set(j["recent"]) == {"A", "B"})
+    rl = j["rules"]
+    check("handpicked.json: compact ASCII JSON with the expected sections",
+          keys_ok and raw.isascii() and raw == json.dumps(j, separators=(",", ":"), ensure_ascii=True).encode()
+          and j["session_date"] == str(nxt[2].date()) and "not investment advice" in j["note"])
+    check("handpicked.json: rules A (1.5 / 3 ATR) and B (1.5 / 2 ATR), 10 sessions, research history attached",
+          (rl["A"]["stop_atr"], rl["A"]["target_atr"], rl["A"]["max_days"]) == (1.5, 3.0, 10)
+          and (rl["B"]["stop_atr"], rl["B"]["target_atr"], rl["B"]["max_days"]) == (1.5, 2.0, 10)
+          and rl["A"]["history"] == hp.HISTORY["A"] and rl["B"]["history"] == hp.HISTORY["B"]
+          and all(hp.HISTORY[t_][k_] is not None for t_ in "AB" for k_ in
+                  ("trades", "target_hit_pct", "target_hit_pct_low", "target_hit_pct_high", "avg_stock_target_hit_pct")))
+    ta, tb = j["today"]["A"], j["today"]["B"]
+    check("handpicked.json: same stocks in both tabs, own target, tracked trade shown",
+          len(ta) == len(tb) == 1 and list(ta[0]) == hp.TODAY_FIELDS and ta[0]["symbol"] == tb[0]["symbol"] == "NEARHI"
+          and ta[0]["target"] == 102.5 and tb[0]["target"] == 100.0 and ta[0]["entry_limit"] == tb[0]["entry_limit"]
+          == 97.5 and ta[0]["stop"] == tb[0]["stop"] == 91.25 and ta[0]["tracked_since"] == str(nxt[2].date()))
+    la, lb = j["live"]["A"], j["live"]["B"]
+    check("handpicked.json: live success per tab (status totals, rates, by source and month, recent calls)",
+          la["calls"] == 2 and la["completed"] == 1 and la["running"] == 1 and la["target_hit_pct"] == 0.0
+          and la["made_money_pct"] == 0.0 and lb["target_hit_pct"] == 100.0 and lb["by_status"] == {"Pending": 1,
+                                                                                                     "Target hit": 1}
+          and lb["by_source"]["live"]["calls"] == 2 and len(lb["by_month"]) >= 1
+          and len(j["recent"]["A"]) == 2 and list(j["recent"]["A"][0]) == hp.RECENT_FIELDS)
+    check("handpicked.json: tab B rows carry no AI confidence (it is measured for the 3-ATR target only)",
+          ta[0]["ai_conf_pct"] == 21.0 and tb[0]["ai_conf_pct"] is None)
+    con.execute("UPDATE hp_calls SET source = 'simulated' WHERE signal_date = ?", (str(hasof.date()),))
+    con.commit()
+    j2 = hp.build(con, nxt[2], rows, g, "2026-12-02T12:00:00Z", tracked)
+    check("handpicked.json: seeded (simulated) calls are kept out of 'live' and shown apart in 'rebuilt'",
+          j2["live"]["A"]["calls"] == 1 and j2["live"]["A"]["completed"] == 0 and j2["rebuilt"]["A"]["calls"] == 1
+          and j2["rebuilt"]["B"]["target_hit_pct"] == 100.0 and "not evidence" in j2["rebuilt"]["A"]["note"]
+          and "simulated" not in j2["live"]["A"]["by_source"] and len(j2["recent"]["A"]) == 2)
+    trk.close()
+
+# gate M: a missing or carried-forward Nifty 500 bar is flagged 'stale' (the gate itself is unchanged)
+real = {"NIFTY500": pd.DataFrame({"open": up - 5, "high": up + 10, "low": up - 10, "close": up, "volume": 1e6},
+                                 index=hdays)}
+check("gate M: a real Nifty 500 bar of the day is not stale; a placeholder bar or an older bar is",
+      hp.market_gate(real, hasof)["stale"] is False and hp.market_gate(n500(up), hasof)["stale"] is True
+      and hp.market_gate(real, hasof + pd.offsets.BDay(1))["stale"] is True
+      and hp.market_gate(real, hasof + pd.offsets.BDay(1))["open"])
+
+with tempfile.TemporaryDirectory() as tmp:                             # one-time seed from the stored daily calls
+    trk = tk.Tracker(Path(tmp) / "recommendations.db")
+    con = trk.con
+    con.execute("INSERT INTO daily_calls (call_date, symbol, timeframe, call_type, side, conf_buy, close, atr) VALUES "
+                "(?, 'NEARHI', 'ST', 'Buy', 1, 0.21, 95.0, 2.5)", (str(hasof.date()),))
+    con.commit()
+    s1 = hp.backfill(con, hprices, n500(up), huni, None, until=hasof + pd.offsets.BDay(1), start=hdays[0])
+    s2 = hp.backfill(con, hprices, n500(up), huni, None, until=hasof + pd.offsets.BDay(1), start=hdays[0])
+    T = pd.read_sql_query("SELECT rule, source, entry_limit, target, stop FROM hp_calls ORDER BY rule", con)
+    check("seed from daily_calls runs once and marks the rows 'simulated' (same levels)",
+          s1["new_calls"] == {"A": 1, "B": 1} and "skipped" in s2 and list(T["source"]) == ["simulated"] * 2
+          and list(T["target"]) == [102.5, 100.0] and list(T["stop"]) == [91.25, 91.25])
+    # next runs: a session caught up with --asof (only in daily_calls) is filled in before the latest session
+    d2_, d3_ = hasof + pd.offsets.BDay(1), hasof + pd.offsets.BDay(2)
+    con.execute("INSERT INTO daily_calls (call_date, symbol, timeframe, call_type, side, conf_buy, close, atr) VALUES "
+                "(?, 'NEARHI', 'ST', 'Buy', 1, 0.21, 95.0, 2.5)", (str(d2_.date()),))
+    con.commit()
+    r3 = hp.run_latest(con, dec, hprices, n500(up), huni, None, d3_)
+    T = pd.read_sql_query("SELECT * FROM hp_calls ORDER BY rule", con)
+    check("latest run: caught-up session filled from daily_calls, today's call = repeat of the running trade",
+          r3.get("catchup", {}).get("sessions") == 1 and r3["log"] == {"A": {"new": 0, "repeat": 1},
+                                                                       "B": {"new": 0, "repeat": 1}}
+          and len(T) == 2 and list(T["repeat_count"]) == [2, 2] and set(T["last_seen"]) == {str(d3_.date())}
+          and r3["tracked"][("A", "NEARHI")] == (str(hasof.date()), "Pending")
+          and hp._meta_get(con, "last_session") == str(d3_.date()) and r3["pool"] == "decisions")
+    # the day's calls are stored -> the pool comes from daily_calls (as in the seed), not the recomputed decisions
+    d4_ = hasof + pd.offsets.BDay(3)
+    con.execute("INSERT INTO daily_calls (call_date, symbol, timeframe, call_type, side, conf_buy, close, atr) VALUES "
+                "(?, 'NEARHI', 'ST', 'Hold / No fresh trade', 0, 0.21, 95.0, 2.5)", (str(d4_.date()),))
+    con.commit()
+    r4 = hp.run_latest(con, dec, hprices, n500(up), huni, None, d4_)
+    check("latest run: stored daily calls of the day are the pool (a Hold there = no handpicked call)",
+          r4["pool"] == "daily_calls" and r4["today"].empty and r4["log"] == {"A": {"new": 0, "repeat": 0},
+                                                                              "B": {"new": 0, "repeat": 0}})
+    trk.close()
+
+with tempfile.TemporaryDirectory() as tmp:                             # a failure part-way leaves no half seed
+    trk = tk.Tracker(Path(tmp) / "recommendations.db")
+    con = trk.con
+    for dd in (hdays[-3], hdays[-2]):
+        con.execute("INSERT INTO daily_calls (call_date, symbol, timeframe, call_type, side, conf_buy, close, atr) "
+                    "VALUES (?, 'NEARHI', 'ST', 'Buy', 1, 0.21, 95.0, 2.5)", (str(dd.date()),))
+    con.commit()
+    s3 = stock(95.0)
+    s3.loc[hdays[-3]:, ["open", "high", "low", "close"]] = 95.0          # passes H on the seeded days too
+    hp3 = {**hprices, "NEARHI": s3}
+    real_sfd, seen = hp.select_from_daily, []
+
+    def failing_sfd(con_, date, *a, **k):
+        seen.append(date)
+        if len(seen) == 2:
+            raise RuntimeError("forced failure on the 2nd seeded session")
+        return real_sfd(con_, date, *a, **k)
+
+    hp.select_from_daily, real_start, hp.BACKFILL_START = failing_sfd, hp.BACKFILL_START, hdays[0]
+    try:
+        hp.run_latest(con, dec, hp3, n500(up), huni, None, hasof)
+        failed = False
+    except RuntimeError:
+        failed = True
+    finally:
+        hp.select_from_daily = real_sfd
+    con.rollback()                                                      # as nifty500_daily does
+    n_rows = con.execute("SELECT COUNT(*) FROM hp_calls").fetchone()[0]
+    check("seed failing part-way: the error reaches the caller and nothing is kept (no rows, no marker)",
+          failed and len(seen) == 2 and n_rows == 0 and hp._meta_get(con, "backfill_done") is None
+          and hp._meta_get(con, "last_session") is None)
+    r5 = hp.run_latest(con, dec, hp3, n500(up), huni, None, hasof)
+    hp.BACKFILL_START = real_start
+    T5 = pd.read_sql_query("SELECT rule, signal_date, source, repeat_count FROM hp_calls ORDER BY rule", con)
+    check("the next run seeds again from scratch: one trade per tab, repeats counted once, no overlaps",
+          r5["backfill"]["new_calls"] == {"A": 1, "B": 1} and len(T5) == 2
+          and list(T5["source"]) == ["simulated"] * 2 and list(T5["repeat_count"]) == [2, 2])
+    trk.close()
 print("ALL PASS" if ok else "SOME CHECKS FAILED")
 sys.exit(0 if ok else 1)
