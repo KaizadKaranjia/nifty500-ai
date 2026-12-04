@@ -19,6 +19,7 @@ Usage (run from any folder):
   python nifty500_daily.py --download-only    only bring the price history up to date (used by the GitHub job)
   python nifty500_daily.py --no-report        store the calls but skip the Excel (catch-up of missed sessions)
   python nifty500_daily.py --apex-export DIR  also write the JSON files for the APEX 'AI Research' popup to DIR
+                                              (latest session: also handpicked.json, see n5ai/handpicked.py)
 
 Exit codes: 0 = OK, 1 = failed (see logs/), 2 = another run is still active.
 Research / paper-trading tool - not investment advice.
@@ -383,6 +384,16 @@ def main() -> int:
         trk.evaluate(prices_then, store.universe, ca)       # (a later run brings past sessions up to date)
         if not args.no_log and data_date == last:
             trk.record_success(data_date)                  # one row per session: the daily success-rate history
+        # ---- 3b. 'AI Handpicked' paper trades (latest session only; never stops the run) -------------------------
+        hp_res = None
+        if not args.no_log and not args.asof and data_date == last:
+            try:
+                from n5ai import handpicked                 # imported here: an error in it never stops the run
+                hp_res = handpicked.run_latest(trk.con, res["decisions"], store.prices, store.bench, store.universe,
+                                               ca, data_date)
+            except Exception as e:
+                trk.con.rollback()
+                log.warning("AI Handpicked step failed (the other outputs are not affected): %s", e, exc_info=True)
         if args.no_report:
             hd = trk.summary()["headline"]
             msg = (f"session {data_date.date()}: calls stored (no Excel requested); success rate "
@@ -417,6 +428,14 @@ def main() -> int:
                        regime=int(res["regime"]))
             json.dump(man, open(exp_dir / "manifest.json", "w"), indent=1)
             log.info("APEX files written to %s: %s", exp_dir, man["counts"])
+            try:
+                (exp_dir / "handpicked.json").unlink(missing_ok=True)   # never leave an older day's file behind
+                if hp_res is not None:
+                    from n5ai import handpicked
+                    handpicked.export(exp_dir, data_date, trk.con, hp_res["today"], hp_res["gate"], gen,
+                                      hp_res["tracked"])
+            except Exception as e:
+                log.warning("handpicked.json not written (the other outputs are not affected): %s", e, exc_info=True)
         prune(out_dir, "Nifty500_AI_Signals_2*.xlsx", keep_days=int(cfg["run"]["keep_reports_days"]))
         prune(data_dir / "runs", "run_*.pkl", keep_n=int(cfg["run"]["keep_run_bundles"]))
         hd = trk.summary()["headline"]
