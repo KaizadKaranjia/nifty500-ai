@@ -176,7 +176,7 @@ TODAY_FIELDS = ["symbol", "company", "sector", "call_type", "close", "atr", "atr
                 "tracked_since", "tracked_status"]
 RECENT_FIELDS = ["signal_date", "symbol", "company", "call_type", "source", "close", "entry_limit", "target", "stop",
                  "status", "outcome", "entry_date", "entry_price", "exit_date", "exit_price", "result_pct",
-                 "days_held", "last_date", "last_price", "repeat_count", "last_seen", "note"]
+                 "days_held", "max_days", "last_date", "last_price", "repeat_count", "last_seen", "note"]
 
 
 def ensure_schema(con: sqlite3.Connection):
@@ -534,6 +534,7 @@ def _recent_rows(T: pd.DataFrame) -> list[dict]:
                     "entry_date": _date(x["entry_date"]), "entry_price": _num(x["entry_price"], 2),
                     "exit_date": _date(x["exit_date"]), "exit_price": _num(x["exit_price"], 2),
                     "result_pct": _num(x["result_pct"], 3), "days_held": _int(x["days_held"]),
+                    "max_days": _int(x["max_days"]),          # the call's own time limit (sessions)
                     "last_date": _date(x["last_date"]), "last_price": _num(x["last_price"], 2),
                     "repeat_count": _int(x["repeat_count"]), "last_seen": _date(x["last_seen"]),
                     "note": _txt(x["note"], 500)})
