@@ -346,6 +346,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                                                                                      "Target hit": 1}
           and lb["by_source"]["live"]["calls"] == 2 and len(lb["by_month"]) >= 1
           and len(j["recent"]["A"]) == 2 and list(j["recent"]["A"][0]) == hp.RECENT_FIELDS)
+    check("handpicked.json: recent calls carry each call's own time limit (max_days 10 in both tabs)",
+          all(len(j["recent"][t_]) == 2 and all(r_.get("max_days") == 10 for r_ in j["recent"][t_]) for t_ in "AB"))
     check("handpicked.json: tab B rows carry no AI confidence (it is measured for the 3-ATR target only)",
           ta[0]["ai_conf_pct"] == 21.0 and tb[0]["ai_conf_pct"] is None)
     con.execute("UPDATE hp_calls SET source = 'simulated' WHERE signal_date = ?", (str(hasof.date()),))
