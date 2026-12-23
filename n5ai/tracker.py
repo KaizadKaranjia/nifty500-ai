@@ -237,6 +237,27 @@ class Tracker:
         log.info("evaluated %d running calls: %s", len(recs), counts)
         return counts
 
+    def reopen_after_ca(self, ca_run) -> int:
+        """A split / bonus found late: the calls made before the ex-date that were closed on or after it were judged on
+        unadjusted prices. They are set back to Pending, so the next evaluate() judges them again from the start.
+        ca_run = [(symbol, ex_date, factor), ...] applied in this run (nothing to do for one found on its ex-date)."""
+        n = 0
+        for table in ("recommendations", "hp_calls"):
+            if self.con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is None:
+                continue
+            cols = [c for c in ("outcome", "note", "entry_date", "entry_price", "exit_date", "exit_price", "result_pct",
+                                "days_held", "last_date", "last_price", "stock_ret_pct", "mkt_ret_pct", "excess_pct")
+                    if c in {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}]
+            for sym, ex, _ in ca_run:
+                n += self.con.execute(
+                    f"UPDATE {table} SET status = 'Pending', {', '.join(c + ' = NULL' for c in cols)}, "
+                    "updated_at = datetime('now','localtime') WHERE symbol = ? AND signal_date < ? AND last_date >= ? "
+                    "AND status NOT IN ('Pending','Open')", (sym, ex, ex)).rowcount
+        self.con.commit()
+        if n:
+            log.info("%d call(s) closed on unadjusted prices are judged again", n)
+        return n
+
     # ---- reporting -----------------------------------------------------------------------------------------------
     def table(self) -> pd.DataFrame:
         return pd.read_sql_query(

@@ -6,19 +6,30 @@ Sources, tried in this order for every missing trading day:
   3. NSE archives                - official bhavcopy / index close files (usually ready by ~6-7 pm IST)
   4. GitHub mirrors              - tilak999/NSE-Data-bank (bhavcopy), Chaudharyrohit2506/nse-daily-ohlcv (indices)
 
-Corporate actions: on an ex-date NSE sets PREV_CLOSE in the bhavcopy to the adjusted base price. If it differs
-from the last close in the store, the whole history of that stock is multiplied by PREV_CLOSE / last close
-(volumes divided), so splits, bonuses, rights and demergers are handled without a separate feed.
+Corporate actions (the whole history of the stock is multiplied by the factor, volumes divided):
+  1. PREV_CLOSE in the bhavcopy differs from the last close in the store: factor = PREV_CLOSE / last close.
+  2. NSE often leaves PREV_CLOSE unadjusted on the ex-date (CONCORDBIO, TECHM, CHOICEIN 1:1 bonus, Nov/Dec-2026: the
+     bonus looked like a crash of 50% and closed the running calls as 'Stop hit'). So the splits, bonuses and demergers
+     of the day are read from NSE's own list (bc<date>.csv in the daily PR<date>.zip).
+  3. List not available: Yahoo's split events, then a first price more than 25% away from the previous close that fits
+     a usual split / bonus ratio.
+A factor of 2. or 3. is used only when the first price of the day is nearer to the adjusted than to the unadjusted
+previous close, so nothing is adjusted twice.
 """
 from __future__ import annotations
 
+import csv
 import gzip
 import io
 import json
 import logging
+import math
 import os
+import re
 import time
+import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -31,6 +42,7 @@ log = logging.getLogger("n5ai.data")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/124.0 Safari/537.36")
 CA_TOL = 0.003                   # |PREV_CLOSE / last close - 1| above this = corporate action
+CA_GAP = 0.25                    # first price this far from the previous close = corporate action, not a price move
 MIRROR_INDEX_FILES = {"NIFTY50": "Nifty_50.csv", "NIFTY500": "Nifty_500.csv", "MIDCAP150": "Nifty_Midcap_150.csv",
                       "SMALLCAP250": "Nifty_Smallcap_250.csv", "NEXT50": "Nifty_Next_50.csv"}
 PRICE_COLS = ["open", "high", "low", "close", "volume", "deliv_qty", "trades", "series", "deliv_per", "turnover_cr"]
@@ -98,6 +110,57 @@ def read_bhav(raw: bytes) -> pd.DataFrame:
     prio = {"EQ": 0, "BE": 1, "BZ": 2}
     b = b.assign(_p=b["SERIES"].map(prio)).sort_values("_p").drop_duplicates("SYMBOL")
     return b.set_index("SYMBOL")
+
+
+def purpose_factor(text: str) -> float | None:
+    """Price factor of an NSE 'PURPOSE' text: 'BONUS 3:1' = 0.25, 'FVSPLT FRM RS 10 TO RS 2' = 0.2 (None = neither)."""
+    t, f = " ".join(str(text).upper().split()), None
+    m = re.search(r"\bBONUS\s*(?:ISSUE|SHARES?)?\s*[-:]?\s*(\d+)\s*:\s*(\d+)", t)
+    if m and not re.search(r"DEB|NCD|NCRPS|PREF|WARRANT", t):           # only bonus shares change the price like this
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > 0 and b > 0:
+            f = b / (a + b)
+    m = re.search(r"\bFRO?M\s*R[SE]\.?\s*(\d+(?:\.\d+)?)\D*?TO\s*R[SE]\.?\s*(\d+(?:\.\d+)?)", t)
+    if m and re.search(r"SPL|SUB|CONS|FACE|\bFV", t):
+        x, y = float(m.group(1)), float(m.group(2))
+        if x > 0 and y > 0 and x != y:
+            f = (f or 1.0) * y / x
+    return f
+
+
+def read_ca_list(raw: bytes, d: pd.Timestamp) -> dict:
+    """NSE PR<date>.zip -> {symbol: (factor or None, text)} of the corporate actions with ex-date d (bc<date>.csv)"""
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        names = [n for n in z.namelist() if re.search(r"(^|/)bc\d{8}\.csv$", n, re.I)]
+        if not names:
+            raise ValueError("no bc<date>.csv in the zip")
+        rows = list(csv.reader(io.StringIO(z.read(names[0]).decode("latin-1"))))
+    head = [c.strip().upper() for c in rows[0]] if rows else []
+    i_ser, i_sym, i_ex, i_pur = (head.index(c) for c in ("SERIES", "SYMBOL", "EX_DT", "PURPOSE"))
+    seen: dict = {}
+    for r in rows[1:]:
+        if len(r) <= i_pur or r[i_ex].strip() != f"{d:%Y-%m-%d}" or r[i_ser].strip() not in ("EQ", "BE", "BZ"):
+            continue
+        text = " ".join(",".join(r[i_pur:]).strip(" ,").upper().split())
+        t = seen.setdefault(r[i_sym].strip(), {}).setdefault(r[i_ser].strip(), [])
+        if text and text not in t:
+            t.append(text)
+    out = {}
+    for sym, by in seen.items():                          # the same action is listed once per series: take one series
+        texts = by.get("EQ") or by.get("BE") or by.get("BZ") or []
+        fs = [f for f in map(purpose_factor, texts) if f]
+        out[sym] = (float(np.prod(fs)) if fs else None, " + ".join(texts))
+    return out
+
+
+def read_split_events(raw: bytes, d: pd.Timestamp) -> float | None:
+    """Yahoo chart JSON -> price factor of the split / bonus on day d (India time)"""
+    ev = (json.loads(raw)["chart"]["result"][0].get("events") or {}).get("splits") or {}
+    f = 1.0
+    for x in ev.values():
+        if (pd.Timestamp(int(x["date"]), unit="s") + pd.Timedelta(hours=5, minutes=30)).normalize() == d:
+            f *= float(x["denominator"]) / float(x["numerator"])
+    return f if f > 0 and abs(f - 1) > 1e-9 else None
 
 
 def read_ind_close(raw: bytes) -> dict:
@@ -295,9 +358,95 @@ def bhav_row(r: pd.Series) -> list:
     return [o, h, lo, c, vol, dq, tr, r["SERIES"], dp, c * vol / 1e7]
 
 
-def apply_bhav(store: PriceStore, d: pd.Timestamp, b: pd.DataFrame, symbols=None) -> dict:
+class CaDay:
+    """Corporate actions of one session: NSE's list (today's or a previous session's file), else Yahoo's split events."""
+
+    def __init__(self, store: PriceStore, fetcher: Fetcher, cfg: dict, d: pd.Timestamp):
+        self.store, self.fetcher, self.cfg, self.d = store, fetcher, cfg, d
+        self.loaded, self.acts = False, None              # acts None = no list available
+
+    def load(self):
+        if self.loaded:
+            return self
+        self.loaded = True
+        url = self.cfg.get("nse_pr_url")
+        # a session's file also lists the coming ex-dates, so an earlier one does as well
+        for x in [self.d] + [self.d - pd.offsets.BDay(k) for k in (1, 2)] if url else []:
+            try:
+                st, raw, src = self.store.fetch_file(f"PR{x:%d%m%y}.zip", [url.format(ddmmyy=f"{x:%d%m%y}")], self.fetcher,
+                                                     lambda r: read_ca_list(r, self.d))
+                if st == "ok":
+                    self.acts = read_ca_list(raw, self.d)
+                    log.info("corporate actions %s: %d stock(s) on the NSE list of %s (source: %s)", self.d.date(),
+                             len(self.acts), x.date(), src)
+                    return self
+            except Exception as e:                        # the list must never stop the price update
+                log.warning("NSE corporate action list of %s unusable: %s", x.date(), e)
+        log.warning("corporate actions %s: NSE list not available - using Yahoo and the price gaps", self.d.date())
+        return self
+
+    def yahoo(self, sym: str) -> float | None:
+        url = self.cfg.get("split_url")
+        if not url:
+            return None
+        t = int(self.d.timestamp())
+        st, raw = self.fetcher.get(url.format(symbol=quote(sym, safe=""), start=t - 3 * 86400, end=t + 3 * 86400))
+        try:
+            return read_split_events(raw, self.d) if st == "ok" else None
+        except Exception as e:
+            log.warning("split events of %s unusable: %s", sym, e)
+            return None
+
+
+# usual price factors: bonus a:b = b/(a+b), split = 1/2, 1/5, 1/10 (and 1/4, 2/5 ...), some with both on one day; consolidation
+CA_RATIOS = [1 / 2, 1 / 3, 2 / 3, 1 / 4, 3 / 5, 1 / 5, 2 / 5, 1 / 6, 1 / 8, 1 / 10, 1 / 15, 1 / 20, 1 / 30, 1 / 40, 1 / 50,
+             1 / 100, 2.0, 5.0, 10.0]
+
+
+def unadjusted_factor(sym: str, q: float, ca: CaDay | None) -> tuple[float, str, str]:
+    """Factor of a corporate action that is not in PREV_CLOSE. q = first price of the day / previous close.
+    Returns (factor or 1.0, source, text for the log and the Excel 'Data checks')."""
+    def nearer(f):
+        return abs(math.log(q / f)) < abs(math.log(q))
+
+    gap = q < 1 - CA_GAP or q > 1 / (1 - CA_GAP)
+    if ca is not None and (ca.loaded or abs(math.log(q)) > 0.08) and ca.load().acts is not None:
+        f, text = ca.acts.get(sym, (None, ""))
+        if f:
+            if nearer(f):
+                return f, "nse-list", text
+            return 1.0, "", (f"{text} is on the NSE list, but the price did not follow (first price / previous close "
+                             f"{q:.3f}) - not adjusted" if abs(math.log(q)) > 0.08 else "")
+        if q < 0.93 and re.search(r"DEMERG|ARRANG|SPIN", text):
+            return q, "nse-list-demerger", text
+        return 1.0, "", (f"first price / previous close {q:.3f}, but no split or bonus on the NSE list"
+                         f"{' (' + text + ')' if text else ''} - not adjusted" if gap else "")
+    if ca is not None and (q < 0.88 or q > 1.3):
+        f = ca.yahoo(sym)
+        if f and abs(math.log(q / f)) < 0.2 and nearer(f):
+            return f, "yahoo", f"split event {f:.4f}"
+    if gap:
+        f = min(CA_RATIOS, key=lambda x: abs(math.log(q / x)))
+        if abs(math.log(q / f)) < 0.05:
+            return f, "price-gap", f"first price / previous close {q:.3f} read as a split or bonus"
+        return 1.0, "", f"first price / previous close {q:.3f} fits no usual split or bonus - not adjusted"
+    return 1.0, "", ""
+
+
+def known_cas(store: PriceStore, d: pd.Timestamp) -> set:
+    """Stocks whose corporate action of day d is already applied (a row in manual_corporate_actions.csv)."""
+    ex, p = d.date().isoformat(), getattr(store, "p_ca", None)
+    known = {x["symbol"] for x in store.ca_new if x["ex_date"] == ex}
+    if p is not None and p.exists():
+        c = pd.read_csv(p, dtype=str)
+        known |= set(c.loc[c["ex_date"] == ex, "symbol"])
+    return known
+
+
+def apply_bhav(store: PriceStore, d: pd.Timestamp, b: pd.DataFrame, symbols=None, ca: CaDay | None = None) -> dict:
     """Append session d to every stock of the store (or `symbols`), adjusting history on corporate actions."""
     stats = {"updated": 0, "ca": 0}
+    known = known_cas(store, d)
     for sym in (symbols if symbols is not None else list(store.prices)):
         if sym not in b.index or sym not in store.prices:
             continue
@@ -307,17 +456,29 @@ def apply_bhav(store: PriceStore, d: pd.Timestamp, b: pd.DataFrame, symbols=None
         r = b.loc[sym]
         if not (np.isfinite(r["CLOSE_PRICE"]) and r["CLOSE_PRICE"] > 0):
             continue
-        if len(df):
+        if len(df) and sym not in known and float(df["close"].iloc[-1]) > 0:
             last_c, prev = float(df["close"].iloc[-1]), float(r["PREV_CLOSE"])
-            if np.isfinite(prev) and prev > 0 and last_c > 0 and abs(prev / last_c - 1) > CA_TOL:
+            if not (np.isfinite(prev) and prev > 0):
+                prev = last_c
+            f, source, text = 1.0, "auto", ""
+            if abs(prev / last_c - 1) > CA_TOL:               # NSE adjusted the previous close
                 f = prev / last_c
+            f2, src2, text = unadjusted_factor(sym, bhav_row(r)[0] / prev, ca)
+            if f != 1.0 and abs(math.log(f / f2)) < 0.02:     # PREV_CLOSE already holds exactly this action
+                f2 = 1.0
+            if f2 != 1.0:                                     # split / bonus that NSE did not put into the previous close
+                f, source = f * f2, src2
+            elif text:
+                log.warning("%s on %s: %s", sym, d.date(), text)
+                store.notes.append(f"{sym} on {d:%d-%b-%Y}: {text}.")
+            if f != 1.0:
                 df = apply_factor(df, f)
                 store.ca_new.append({"symbol": sym, "ex_date": d.date().isoformat(), "factor": round(f, 8),
-                                     "last_close_before": last_c, "nse_prev_close": prev, "source": "auto"})
+                                     "last_close_before": last_c, "nse_prev_close": prev, "source": source})
                 store.ca_run.append((sym, d.date().isoformat(), f))
                 stats["ca"] += 1
-                log.info("corporate action %s on %s: history x %.6f (prev close %.2f -> %.2f)", sym, d.date(), f,
-                         last_c, prev)
+                log.info("corporate action %s on %s: history x %.6f (last close %.2f, NSE prev close %.2f, %s%s)", sym,
+                         d.date(), f, last_c, prev, source, ": " + text if text else "")
         row = pd.DataFrame([bhav_row(r)], columns=PRICE_COLS, index=pd.DatetimeIndex([d], name=df.index.name))
         store.prices[sym] = pd.concat([df, row]) if len(df) else row
         stats["updated"] += 1
@@ -373,7 +534,7 @@ def update_prices(store: PriceStore, fetcher: Fetcher, cfg: dict, today: pd.Time
     applied = []
     for d in cand:
         if d in got:
-            s = apply_bhav(store, d, got[d])
+            s = apply_bhav(store, d, got[d], ca=CaDay(store, fetcher, cfg, d).load())
             applied.append(d)
             log.info("session %s applied: %d stocks updated, %d corporate actions", d.date(), s["updated"], s["ca"])
         elif any(x > d for x in got):
@@ -547,7 +708,7 @@ def backfill_symbol(store: PriceStore, fetcher: Fetcher, cfg: dict, sym: str):
         fname = f"sec_bhavdata_full_{d:%d%m%Y}.csv"
         st, raw, _ = store.fetch_file(fname, bhav_urls(cfg, d), fetcher, validate_bhav_for(d))
         if st == "ok":
-            apply_bhav(store, d, read_bhav(raw), symbols=[sym])
+            apply_bhav(store, d, read_bhav(raw), symbols=[sym], ca=CaDay(store, fetcher, cfg, d))
 
 
 def apply_manual_cas(store: PriceStore, path: Path):
@@ -571,6 +732,14 @@ def apply_manual_cas(store: PriceStore, path: Path):
         except ValueError:
             log.warning("manual corporate action row not understood: %s", key)
             continue
+        if exd > store.last_date():                       # not reached yet: a later run applies it
+            continue
+        if store.p_ca.exists() or store.ca_new:           # the automatic check found it already (1/f = undo row: applied)
+            old = pd.concat([pd.read_csv(store.p_ca) if store.p_ca.exists() else None, pd.DataFrame(store.ca_new)])
+            old = old[(old["symbol"] == sym) & (old["ex_date"] == exd.date().isoformat()) & (old["source"] != "manual")]
+            if any(abs(float(x) / f - 1) < 0.05 for x in old["factor"]):
+                done.add(key)
+                continue
         df = store.prices[sym].copy()
         mask = df.index < exd
         for c in ("open", "high", "low", "close"):
