@@ -58,6 +58,9 @@ DEFAULTS = {
         "nse_bhav_url": "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv",
         "mirror_bhav_url": "https://raw.githubusercontent.com/tilak999/NSE-Data-bank/main/data/"
                            "sec_bhavdata_full_{ddmmyyyy}.csv",
+        "nse_pr_url": "https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PR{ddmmyy}.zip",
+        "split_url": "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.NS?period1={start}&period2={end}"
+                     "&interval=1d&events=split",
         "nse_index_url": "https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv",
         "mirror_index_url": "https://raw.githubusercontent.com/Chaudharyrohit2506/nse-daily-ohlcv/main/data/chatgpt/"
                             "index/{file}",
@@ -328,13 +331,14 @@ def main() -> int:
         if not args.report_only:
             sig_before = store.signature()
             du.apply_symbol_changes(store, data_dir / "symbol_changes.csv")
-            du.apply_manual_cas(store, data_dir / "manual_corporate_actions.csv")
             if not args.no_download:
                 du.refresh_universe(store, fetcher, scfg, today, force=args.refresh_universe)
             new_sessions = du.update_prices(store, fetcher, scfg, today)
+            du.apply_manual_cas(store, data_dir / "manual_corporate_actions.csv")
             du.update_indices(store, fetcher, scfg, new_sessions)
             du.refresh_universe_stats(store)
-            store.save(full=bool(new_sessions) or store.signature() != sig_before)
+            trk.reopen_after_ca(store.ca_run)
+            store.save(full=bool(new_sessions) or bool(store.ca_run) or store.signature() != sig_before)
             companies = dict(zip(store.universe["symbol"], store.universe["company"]))
         last = store.last_date()
         if args.download_only:
@@ -414,7 +418,7 @@ def main() -> int:
                "data_note": ("Data: NSE bhavcopy and index closes (nsearchives.nseindia.com; GitHub mirrors "
                              "tilak999/NSE-Data-bank and Chaudharyrohit2506/nse-daily-ohlcv as fallback), history from "
                              "kaushikghoshindia/NSE500Tracker. Splits, bonuses and demergers are adjusted automatically "
-                             "from NSE's adjusted previous close. Research tool - not investment advice.")}
+                             "from NSE's corporate action list. Research tool - not investment advice.")}
         xlsx = out_dir / f"Nifty500_AI_Signals_{data_date:%Y%m%d}.xlsx"
         log.info("writing %s", xlsx)
         report.build_workbook(ctx, xlsx)
