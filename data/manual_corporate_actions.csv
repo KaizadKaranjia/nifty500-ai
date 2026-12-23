@@ -4,3 +4,9 @@ symbol,ex_date,factor,note
 # factor multiplies all prices BEFORE ex_date: split 10->2 = 0.2 ; bonus 1:1 = 0.5 ; bonus 1:4 = 0.8
 # demerger: factor = ex-date opening price / previous close. To undo a wrong automatic factor f, add 1/f.
 # Example (remove the # to use):  XYZ,2026-11-20,0.5,bonus 1:1
+# Missed before the job read NSE's corporate action list (23-Dec-2026); ratios from NSE's bc files:
+JSWDULUX,2026-10-22,0.1,split 10->1
+CONCORDBIO,2026-11-04,0.5,bonus 1:1
+TECHM,2026-11-30,0.5,bonus 1:1
+CHOICEIN,2026-12-18,0.5,bonus 1:1
+BOSCHLTD,2026-12-23,0.05,bonus 3:1 + split 10->2
