@@ -1,0 +1,34 @@
+{
+ "schema": 1,
+ "session_date": "2026-12-24",
+ "generated_utc": "2026-12-24T20:18:12Z",
+ "folder": "d/2026-12-24",
+ "files": {
+  "signals": "d/2026-12-24/signals.json",
+  "calls": "d/2026-12-24/calls.json",
+  "success": "d/2026-12-24/success.json",
+  "handpicked": "d/2026-12-24/handpicked.json"
+ },
+ "counts": {
+  "signals": 1500,
+  "calls": 3531,
+  "success": 16,
+  "daily": 58
+ },
+ "headline": {
+  "success_rate_pct": 45.3,
+  "completed": 2076,
+  "success_rate_mature_pct": 47.1,
+  "mature": 1899,
+  "running": 1446,
+  "calls": 3531,
+  "first_date": "2026-09-25",
+  "last_date": "2026-12-24"
+ },
+ "regime": 1,
+ "excel": "excel/Nifty500_AI_Signals_latest.xlsx",
+ "sessions_computed": [
+  "2026-12-24"
+ ],
+ "note": "Research / paper-trading output - not investment advice."
+}
