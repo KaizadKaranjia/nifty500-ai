@@ -1,0 +1,22 @@
+{
+ "counts": {
+  "signals": 1500,
+  "calls": 3827,
+  "success": 17,
+  "daily": 63
+ },
+ "headline": {
+  "success_rate_pct": 44.6,
+  "completed": 2332,
+  "success_rate_mature_pct": 46.5,
+  "mature": 2138,
+  "running": 1483,
+  "calls": 3827,
+  "first_date": "2026-09-25",
+  "last_date": "2027-01-01"
+ },
+ "session_date": "2027-01-01",
+ "generated_utc": "2027-01-01T21:33:09Z",
+ "excel": "Nifty500_AI_Signals_20270101.xlsx",
+ "regime": 1
+}
